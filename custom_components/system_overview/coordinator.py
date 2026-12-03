@@ -17,6 +17,16 @@ from .const import DOMAIN, UPDATE_INTERVAL_SECONDS
 _LOGGER = logging.getLogger(__name__)
 
 
+def _get_supervisor_socket() -> str | None:
+    """Returnerar sökvägen till Supervisor Unix-socket om den finns."""
+    socket_path = os.environ.get("SUPERVISOR_SOCKET")
+    if socket_path and os.path.exists(socket_path):
+        return socket_path
+    if os.path.exists("/run/supervisor.sock"):
+        return "/run/supervisor.sock"
+    return None
+
+
 def _get_supervisor_data_path() -> str | None:
     """Hämtar den faktiska databanan för Supervisor från container-monteringen."""
     try:
@@ -47,9 +57,8 @@ def _get_primary_ipv4():
     return None
 
 
-async def _supervisor_get_json(session, token, path):
-    url = "http://supervisor" + path
-    headers = {"Authorization": "Bearer " + token}
+async def _supervisor_get_json(session, base_url, path, headers=None):
+    url = base_url + path
     try:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
             if resp.status != 200:
@@ -106,7 +115,9 @@ class SystemOverviewCoordinator(DataUpdateCoordinator):
 
         host_os = await self.hass.async_add_executor_job(platform.platform)
 
-        token = os.environ.get("SUPERVISOR_TOKEN")
+        socket_path = _get_supervisor_socket()
+        token = None if socket_path else os.environ.get("SUPERVISOR_TOKEN")
+
         supervisor_core_info = None
         supervisor_info = None
         supervisor_system_info = None
@@ -114,13 +125,23 @@ class SystemOverviewCoordinator(DataUpdateCoordinator):
         core_stats = None
         supervisor_stats = None
 
-        if token:
-            supervisor_core_info = await _supervisor_get_json(self._session, token, "/core/info")
-            supervisor_info = await _supervisor_get_json(self._session, token, "/supervisor/info")
-            supervisor_system_info = await _supervisor_get_json(self._session, token, "/info")
-            host_info = await _supervisor_get_json(self._session, token, "/host/info")
-            core_stats = await _supervisor_get_json(self._session, token, "/core/stats")
-            supervisor_stats = await _supervisor_get_json(self._session, token, "/supervisor/stats")
+        if socket_path:
+            connector = aiohttp.UnixConnector(path=socket_path)
+            async with aiohttp.ClientSession(connector=connector) as sock_session:
+                supervisor_core_info = await _supervisor_get_json(sock_session, "http://localhost", "/core/info")
+                supervisor_info = await _supervisor_get_json(sock_session, "http://localhost", "/supervisor/info")
+                supervisor_system_info = await _supervisor_get_json(sock_session, "http://localhost", "/info")
+                host_info = await _supervisor_get_json(sock_session, "http://localhost", "/host/info")
+                core_stats = await _supervisor_get_json(sock_session, "http://localhost", "/core/stats")
+                supervisor_stats = await _supervisor_get_json(sock_session, "http://localhost", "/supervisor/stats")
+        elif token:
+            headers = {"Authorization": "Bearer " + token}
+            supervisor_core_info = await _supervisor_get_json(self._session, "http://supervisor", "/core/info", headers)
+            supervisor_info = await _supervisor_get_json(self._session, "http://supervisor", "/supervisor/info", headers)
+            supervisor_system_info = await _supervisor_get_json(self._session, "http://supervisor", "/info", headers)
+            host_info = await _supervisor_get_json(self._session, "http://supervisor", "/host/info", headers)
+            core_stats = await _supervisor_get_json(self._session, "http://supervisor", "/core/stats", headers)
+            supervisor_stats = await _supervisor_get_json(self._session, "http://supervisor", "/supervisor/stats", headers)
 
         docker_version = _extract_docker_version(supervisor_system_info, host_info)
 
@@ -149,7 +170,7 @@ class SystemOverviewCoordinator(DataUpdateCoordinator):
                 "external_url": self.hass.config.external_url,
             },
             "supervisor": {
-                "available": token is not None,
+                "available": bool(socket_path or token),
                 "data_path": data_path,
                 "core_info": supervisor_core_info,
                 "supervisor_info": supervisor_info,
@@ -185,9 +206,8 @@ def _tail_lines(text, max_lines, max_chars=12000):
     return text
 
 
-async def _supervisor_get_text(session, token, path):
-    url = "http://supervisor" + path
-    headers = {"Authorization": "Bearer " + token}
+async def _supervisor_get_text(session, base_url, path, headers=None):
+    url = base_url + path
     try:
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
             if resp.status != 200:
@@ -210,18 +230,28 @@ class SystemOverviewLogsCoordinator(DataUpdateCoordinator):
         )
 
     async def _async_update_data(self):
-        token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
+        socket_path = _get_supervisor_socket()
+        token = None if socket_path else os.environ.get("SUPERVISOR_TOKEN")
+
+        if not socket_path and not token:
             return {
                 "available": False,
                 "provider": self.provider,
                 "text": "",
-                "error": "SUPERVISOR_TOKEN is not set",
+                "error": "SUPERVISOR_SOCKET is not set",
             }
 
-        text = await _supervisor_get_text(self._session, token, "/" + self.provider + "/logs/latest")
-        if text is None:
-            text = await _supervisor_get_text(self._session, token, "/" + self.provider + "/logs")
+        if socket_path:
+            connector = aiohttp.UnixConnector(path=socket_path)
+            async with aiohttp.ClientSession(connector=connector) as sock_session:
+                text = await _supervisor_get_text(sock_session, "http://localhost", "/" + self.provider + "/logs/latest")
+                if text is None:
+                    text = await _supervisor_get_text(sock_session, "http://localhost", "/" + self.provider + "/logs")
+        else:
+            headers = {"Authorization": "Bearer " + token}
+            text = await _supervisor_get_text(self._session, "http://supervisor", "/" + self.provider + "/logs/latest", headers)
+            if text is None:
+                text = await _supervisor_get_text(self._session, "http://supervisor", "/" + self.provider + "/logs", headers)
 
         if text is None:
             return {
